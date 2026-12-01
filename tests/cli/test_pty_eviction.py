@@ -1,13 +1,15 @@
 """_evict_for_new_session — the only code that kills a live shell unbidden.
 
 Three outcomes: under the cap (no-op), at the cap with detached sessions (kill
-the OLDEST detached one), at the cap with everything attached (refuse). Only the
+the OLDEST detached one that sits at a bare prompt), at the cap with everything
+attached or still working (refuse). Only the
 first and third were covered. The middle branch is LRU by one character —
 `min(detached, key=...)` vs `max` — and getting it backwards kills the shell
 someone is most likely to come back to, while leaving the stale one to rot.
 
 Unit tests with stand-in sessions: the real PtySession forks a shell, and the
-branch under test only reads `.q` and `.detached_at` and calls `.kill()`.
+branch under test only reads `.q`, `.detached_at` and `.busy()` and calls
+`.kill()`.
 """
 import pytest
 
@@ -18,11 +20,15 @@ class FakeSession:
     """Enough of PtySession for the eviction branch; kill() de-registers the
     way PtySession._teardown does."""
 
-    def __init__(self, sid, detached_at, attached=False):
+    def __init__(self, sid, detached_at, attached=False, working=False):
         self.sid = sid
         self.detached_at = detached_at
         self.q = object() if attached else None      # q is None == detached
+        self.working = working                       # something besides the shell runs
         self.killed = False
+
+    def busy(self):
+        return self.working
 
     def kill(self):
         self.killed = True
@@ -80,3 +86,23 @@ def test_an_attached_session_is_never_the_victim(sessions):
     assert us._evict_for_new_session() is True
     assert sessions.get("s5") is None or sessions["s5"].killed
     assert not any(s.killed for sid, s in sessions.items() if sid != "s5")
+
+
+def test_a_detached_shell_still_running_something_is_never_the_victim(sessions):
+    """A lost tab can hide an agent mid-task: only an idle detached shell
+    makes room, even when the busy one is older."""
+    _fill(sessions, us.PTY_MAX_SESSIONS, attached=True)
+    sessions["s2"].q = None
+    sessions["s2"].detached_at = 50.0       # the oldest detached …
+    sessions["s2"].working = True           # … but an agent still runs in it
+    sessions["s8"].q = None
+    sessions["s8"].detached_at = 400.0
+    assert us._evict_for_new_session() is True
+    assert not sessions["s2"].killed if "s2" in sessions else False
+    assert "s8" not in sessions, "the idle detached shell should have made room"
+
+
+def test_at_the_cap_with_only_busy_detached_shells_refuses(sessions):
+    _fill(sessions, us.PTY_MAX_SESSIONS, working=True)     # all detached, all working
+    assert us._evict_for_new_session() is False
+    assert not any(s.killed for s in sessions.values())
