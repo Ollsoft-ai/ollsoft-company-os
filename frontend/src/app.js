@@ -1270,7 +1270,7 @@ function wireNav() {
   // on a phone the drawer goes with it, so the surface is what you see next.
   const menu = $("#user-menu"), who = $("#user-btn");
   const setOpen = (on) => {
-    if (on) renderAccounts();
+    if (on) { renderAccounts(); paintTermsBadge(); }
     menu.hidden = !on;
     who.setAttribute("aria-expanded", on ? "true" : "false");
     who.classList.toggle("open", on);
@@ -1530,6 +1530,7 @@ async function loadWhoami() {
   restoreTreeState();   // before the first loadTree() render (boot awaits us first)
   if (!canShell) {
     $("#toggleterm").hidden = true;
+    $("#terms-btn").hidden = true;
     $("#cron-btn").hidden = true;
   }
 }
@@ -7387,6 +7388,8 @@ const EXTRA_COMMANDS = [
   { id: "hidden", label: "Show / hide dot-files", run: () => $("#hidden-toggle").click() },
   { id: "foldall", label: "Collapse / expand all folders", run: toggleFoldAll },
   { id: "cron", label: "Scheduled jobs (cron)", when: () => canShell, run: openCron },
+  { id: "termlist", label: "Running terminals — reopen a shell that lost its tab", when: () => canShell,
+    run: openTermList },
   { id: "admin", label: "Admin — users, groups, network", when: () => !$("#admin-btn").hidden,
     run: openAdmin },
   { id: "settings", label: "Settings — theme and preferences", run: () => openSettings() },
@@ -9326,8 +9329,9 @@ async function attachTerminal(t, cmd) {
 registerView("term", {
   label: "Terminal",
   icon: () => I.term,
-  title: (t) => (t.connected === false ? "⟳ " : "") + t.name,
-  tooltip: (t) => (t.exited ? "exited — " : "") + t.name + (t.pending ? " (connecting)" : ""),
+  title: (t) => (t.away ? "⇄ " : t.connected === false ? "⟳ " : "") + t.name,
+  tooltip: (t) => (t.exited ? "exited — " : "") + t.name + (t.pending ? " (connecting)" : "")
+    + (t.away ? " — open in another window" : ""),
   key: () => null,          // every terminal is its own thing
   contentClass: "term term-content",
   placement: { target: "dock" },
@@ -9337,6 +9341,9 @@ registerView("term", {
     t.name = spec.name ||
       (spec.cmd ? spec.cmd.trim().split(/\s+/)[0].slice(0, 14) : "bash " + (++termSeq));
     t.pending = true; t.connected = false; t.term = null; t.ws = null; t.exited = false;
+    // opened from Running terminals: reattach that shell, never conjure a new
+    // one under its id if it ended in the meantime
+    t.attachOnly = !!spec.attach;
   },
   restore: (spec) => (typeof spec.sid === "string" && spec.sid
     ? { kind: "term", sid: spec.sid, name: typeof spec.name === "string" ? spec.name : undefined } : null),
@@ -9363,8 +9370,11 @@ function connectTerm(t) {
   // restart gets your layout back). Every RECONNECT is attach-only: if the
   // session is gone the shell really ended, and silently handing over a fresh
   // one under the same tab name would hide that.
+  // The name rides along so Running terminals can show it for a shell no
+  // tab in any window holds any more.
   const ws = new WebSocket(wsBase() + "/pty?session=" + t.sid + "&have=" + t.rx +
-                           (t.everConnected ? "&create=0" : ""));
+                           "&name=" + encodeURIComponent(t.name || "") +
+                           (t.everConnected || t.attachOnly ? "&create=0" : ""));
   ws.binaryType = "arraybuffer";
   t.ws = ws;
   // every handler checks it still speaks for t.ws — a replaced socket's late
@@ -9389,6 +9399,7 @@ function connectTerm(t) {
   ws.onclose = async () => {
     if (t.ws !== ws || !terms.includes(t)) return;
     if (t.exited) { killTerminal(t); return; }
+    if (t.away) { setTermConn(t, false); return; }   // another window has it — wait for "take back"
     setTermConn(t, false);
     // An OLD backend (v10) closes the socket without ever saying why — a shell
     // that exited and a dropped network look identical there, and reattaching
@@ -9428,9 +9439,12 @@ function termCtl(t, raw) {
   } else if (m.gone) {      // reattach found nothing: it ended while we were away
     t.exited = true;
     kbToast('Terminal "' + t.name + '" ended while it was disconnected');
-  } else if (m.detached) {  // another window took this session over — let it go
-    t.exited = true;
-    kbToast('Terminal "' + t.name + '" is now attached in another window');
+  } else if (m.detached) {
+    // Another window took this shell over. Keep the tab — greyed, with a way
+    // to take it back. Retiring it here used to save a layout without it into
+    // the localStorage every window shares, and the shell then ran on with no
+    // tab anywhere.
+    t.away = true;
   } else if (m.error) {
     t.exited = true;
     kbToast(m.error, "err");
@@ -9438,10 +9452,21 @@ function termCtl(t, raw) {
 }
 
 function setTermConn(t, on) {
-  if (t.connected === on) return;
+  if (t.connected === on && !!(t.bn && t.bn.dataset.away) === !!(!on && t.away)) return;
   t.connected = on;
   t.el.classList.toggle("term-offline", !on);
-  if (!on && !t.bn) {
+  if (t.bn) { t.bn.remove(); t.bn = null; }
+  if (!on && t.away) {
+    t.bn = document.createElement("button");
+    t.bn.type = "button";
+    t.bn.className = "term-reconnect term-away";
+    t.bn.dataset.away = "1";
+    t.bn.setAttribute("data-testid", "term-take-back");
+    t.bn.textContent = "Open in another window — take it back here";
+    t.bn.title = "The shell keeps running; only one window can show it at a time.";
+    t.bn.addEventListener("click", () => takeBackTerm(t));
+    t.el.appendChild(t.bn);
+  } else if (!on) {
     t.bn = document.createElement("div");
     t.bn.className = "term-reconnect";
     t.bn.textContent = "reconnecting… (click to retry)";
@@ -9449,15 +9474,31 @@ function setTermConn(t, on) {
       + "getting the connection back. Click to retry now.";
     t.bn.addEventListener("click", retryTermsNow);
     t.el.appendChild(t.bn);
-  } else if (on && t.bn) { t.bn.remove(); t.bn = null; }
+  }
   renderTermTabs();
+}
+
+// Pull a shell that another window took back into this one (that window then
+// greys its tab the same way).
+function takeBackTerm(t) {
+  if (!terms.includes(t) || t.exited) return;
+  t.away = false;
+  if (t.reTimer) { clearTimeout(t.reTimer); t.reTimer = null; }
+  t.retries = 0;
+  if (t.bn) { t.bn.remove(); t.bn = null; }
+  t.connected = null;   // force setTermConn to repaint whichever way it goes
+  setTermConn(t, false);
+  connectTerm(t);
+  activateTerm(t, true);
 }
 
 // The instant the world comes back (network up, tab visible again), skip the
 // backoff and reattach every disconnected terminal right away.
 function retryTermsNow() {
   for (const t of terms) {
-    if (t.exited || (t.ws && t.ws.readyState <= 1)) continue;
+    // an away tab waits for "take back": coming back to this window must not
+    // yank the shell out of the one you were just using
+    if (t.exited || t.away || (t.ws && t.ws.readyState <= 1)) continue;
     if (t.reTimer) { clearTimeout(t.reTimer); t.reTimer = null; }
     t.retries = 0;
     connectTerm(t);
@@ -9509,7 +9550,8 @@ function killTerminal(t, fromPointer) {
   // detach — the session would keep running for reattachment)
   if (t.ws.readyState === 1) {
     try { t.ws.send(JSON.stringify({ kill: true })); } catch (e) { /* racing close */ }
-  } else if (!t.exited) {
+  } else if (!t.exited && !t.away) {
+    // (an away tab only leaves THIS window: the shell is in use in another)
     // Killed while disconnected: the shell may still be running server-side —
     // reach the session once more just to end it. create=0 is essential: with
     // it, a session that is already gone stays gone (without it this would
@@ -9539,6 +9581,115 @@ function killTerminal(t, fromPointer) {
   else { showEachPanesTab(); renderTabBar(); }
   refocus();
   saveSession();
+}
+
+// ---- Running terminals -----------------------------------------------------
+// Every shell the backend runs, whichever window shows it — or none: a tab
+// closed in one window, a layout another window overwrote. Open one here,
+// take one back from another window, or end it.
+async function fetchTermSessions() {
+  try {
+    const r = await fetch("/api/pty/sessions");
+    if (r.status === 404) return { old: true, sessions: [] };   // backend from before the list
+    if (!r.ok) return null;
+    return await r.json();
+  } catch (e) { return null; }
+}
+
+// how many shells run with no window showing them — on the menu entry
+async function paintTermsBadge() {
+  const n = $("#terms-btn .terms-n");
+  if (!n || !canShell) return;
+  const d = await fetchTermSessions();
+  const hidden = d && !d.old ? d.sessions.filter((s) => !s.attached && !terms.some((t) => t.sid === s.sid)).length : 0;
+  n.textContent = hidden ? hidden + " hidden" : "";
+}
+
+function homeShort(p) {
+  return whoamiUser && p ? p.replace(new RegExp("^/home/" + whoamiUser.replace(/[^\w.-]/g, "") + "(?=/|$)"), "~") : p || "";
+}
+
+async function openTermList() {
+  if (!canShell) { kbToast("This account has no terminal access", "err"); return; }
+  const ov = document.createElement("div");
+  ov.className = "modal-overlay";
+  ov.setAttribute("data-testid", "term-list");
+  const card = el2("div", "modal-card termlist-card");
+  const head = el2("div", "modal-head");
+  const x = el2("button", "modal-x", "×"); x.type = "button"; x.title = "Close";
+  const sub = el2("span", "muted", "");
+  head.append(el2("b", "", "Running terminals"), sub, x);
+  const list = el2("div", "termlist");
+  const note = el2("div", "termlist-note muted",
+    "A shell keeps running when its tab or window closes. One window shows it at a time — opening it here greys it out in the other.");
+  card.append(head, list, note);
+  ov.append(card);
+  document.body.append(ov);
+  let timer = null;
+  const close = () => { clearInterval(timer); ov.remove(); };
+  x.addEventListener("click", close);
+  ov.addEventListener("click", (e) => { if (e.target === ov) close(); });
+
+  async function paint() {
+    if (!document.body.contains(ov)) { clearInterval(timer); return; }
+    const d = await fetchTermSessions();
+    if (!document.body.contains(ov)) return;
+    list.textContent = "";
+    if (!d || d.old) {
+      list.append(el2("div", "trash-empty muted", d ? "Your backend predates this list — it starts the new version the next time it restarts."
+                                                     : "Could not read your terminals."));
+      return;
+    }
+    sub.textContent = d.sessions.length + " of " + d.max + " · oldest first";
+    if (!d.sessions.length) {
+      list.append(el2("div", "trash-empty muted", "No terminal is running."));
+      return;
+    }
+    for (const s of d.sessions) {
+      const here = terms.find((t) => t.sid === s.sid);
+      const row = el2("div", "trash-item termlist-item" + (s.attached ? "" : " hidden-term"));
+      row.setAttribute("data-testid", "term-list-item");
+      row.dataset.sid = s.sid;
+      const ic = el2("span", "trash-ic"); ic.innerHTML = I.term;
+      const body = el2("div", "trash-body");
+      const name = el2("div", "trash-name", (here && here.name) || s.name || "terminal");
+      const where = here && !here.away ? "open here" : s.attached ? "open in another window" : "not open anywhere";
+      const chip = el2("span", "termlist-where" + (s.attached ? "" : " warn"), where);
+      name.append(" ", chip);
+      const what = s.busy ? s.command : "idle shell";
+      const bits = [what, homeShort(s.cwd), "output " + agoShort(s.last_output), "started " + agoShort(s.created)].filter(Boolean);
+      const line = el2("div", "trash-from", bits.join(" · "));
+      line.title = (s.busy ? s.command + "\n" : "") + s.cwd;
+      body.append(name, line);
+      const acts = el2("div", "trash-acts");
+      const open = el2("button", "mini", here && !here.away ? "Show" : here ? "Take back" : "Open here");
+      open.type = "button"; open.setAttribute("data-testid", "term-list-open");
+      open.addEventListener("click", () => {
+        close();
+        if (here && terms.includes(here)) {
+          if (here.away) takeBackTerm(here); else { if (isDock(paneOf(here))) showDock(); activateTerm(here, true); }
+        } else {
+          openView("term", { sid: s.sid, name: s.name || undefined, attach: true });
+        }
+      });
+      const end = el2("button", "mini trash-forget", "End"); end.type = "button";
+      end.setAttribute("data-testid", "term-list-end");
+      end.title = "End this shell and whatever runs in it";
+      end.addEventListener("click", async () => {
+        const msg = "End “" + (s.name || "terminal") + "”" + (s.busy ? " and the " + s.command.split(/\s+/)[0].split("/").pop() + " running in it" : "") + "?";
+        if (!await kbConfirm(msg, { title: "End terminal", ok: "End it", danger: true })) return;
+        const r = await fetch("/api/pty/end", { method: "POST", headers: { "content-type": "application/json" },
+                                                body: JSON.stringify({ sid: s.sid }) }).catch(() => null);
+        if (!r || !r.ok) kbToast("Could not end that terminal", "err");
+        paint();
+      });
+      acts.append(open, end);
+      row.append(ic, body, acts);
+      list.append(row);
+    }
+  }
+  await paint();
+  timer = setInterval(paint, 4000);   // idle times and new shells, while it is open
 }
 
 function fitTerm(t) {
@@ -9696,6 +9847,7 @@ async function boot() {
     if (kbd) { kbd.textContent = comboLabel("Mod+K"); kbd.hidden = false; }
   }
   $("#cron-btn").addEventListener("click", openCron);
+  $("#terms-btn").addEventListener("click", openTermList);
   // Show the Admin entry (in the user menu) to platform admins (sudo group) —
   // and, network-section only, to users delegated write access on
   // .os/egress.json. Whether it appears is not something the first paint waits

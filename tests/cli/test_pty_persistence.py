@@ -269,3 +269,89 @@ def test_shell_exit_is_announced_explicitly():
                     f"shell exit was not announced: {texts}"
 
     run(go())
+
+
+def test_running_terminals_lists_every_shell_and_ends_one():
+    """/api/pty/sessions shows every shell — including one no tab holds any
+    more — with the name its tab sent, what runs in it and whether a window
+    has it; /api/pty/end ends it wherever it is open."""
+    sid = os.urandom(8).hex()
+    cookies = dict(cl("bob").cookies)
+
+    async def go():
+        async with aiohttp.ClientSession(cookies=cookies) as s:
+            async def listed():
+                r = await s.get(f"{BASE}/api/pty/sessions")
+                assert r.status == 200, await r.text()
+                return {x["sid"]: x for x in (await r.json())["sessions"]}
+
+            ws = await s.ws_connect(pty_url(sid) + "&name=agent%1bx")
+            await collect(ws, want=b"$")
+            e = (await listed())[sid]
+            assert e["name"] == "agentx", "control characters must not reach the list"
+            assert e["attached"] and not e["busy"], e
+            await ws.send_bytes(b"sleep 60\n")
+            await asyncio.sleep(0.8)
+            await ws.close()                       # the tab is gone; the shell is not
+            await asyncio.sleep(0.3)
+            e = (await listed())[sid]
+            assert e["busy"] and e["command"] == "sleep 60", e
+            assert not e["attached"] and e["detached_at"], e
+
+            r = await s.post(f"{BASE}/api/pty/end", json={"sid": sid})
+            assert r.status == 200, await r.text()
+            await asyncio.sleep(0.3)
+            assert sid not in await listed()
+            r = await s.post(f"{BASE}/api/pty/end", json={"sid": sid})
+            assert r.status == 404
+            async with s.ws_connect(pty_url(sid) + "&create=0") as again:
+                texts, _ = await collect(again, timeout=4.0)
+                assert any(t.get("gone") for t in texts), texts
+
+    run(go())
+
+
+def test_cap_never_evicts_a_hidden_shell_that_is_still_working():
+    """A shell whose tab got lost may hold an agent mid-task: at the cap only a
+    hidden IDLE shell makes room, and with none the new one is refused."""
+    cookies = dict(cl("carol").cookies)
+
+    async def go():
+        async with aiohttp.ClientSession(cookies=cookies) as s:
+            async def listed():
+                return {x["sid"]: x for x in
+                        (await (await s.get(f"{BASE}/api/pty/sessions")).json())["sessions"]}
+            busy = os.urandom(8).hex()
+            held = []
+            try:
+                w = await s.ws_connect(pty_url(busy))
+                await collect(w, want=b"$")
+                await w.send_bytes(b"sleep 300\n")
+                await asyncio.sleep(0.6)
+                await w.close()                    # oldest detached, and busy
+                for _ in range(11):
+                    x = await s.ws_connect(pty_url(os.urandom(8).hex()))
+                    await collect(x, want=b"$", timeout=10.0)
+                    held.append(x)
+                extra = await s.ws_connect(pty_url(os.urandom(8).hex()))
+                texts, _ = await collect(extra, timeout=6.0)
+                await extra.close()
+                assert any("too many" in str(t.get("error", "")) for t in texts), texts
+                assert busy in await listed(), "a hidden shell running a job was evicted"
+                # a hidden idle shell IS fair game
+                await held.pop(0).close()
+                await asyncio.sleep(0.3)
+                ok = await s.ws_connect(pty_url(os.urandom(8).hex()))
+                held.append(ok)
+                await collect(ok, want=b"$", timeout=10.0)
+                assert busy in await listed()
+            finally:
+                for sid in await listed():
+                    await s.post(f"{BASE}/api/pty/end", json={"sid": sid})
+                for ws in held:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+
+    run(go())

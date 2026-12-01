@@ -1308,6 +1308,11 @@ body.touch-drag .pane-drop-ind { transition: none; }
   font: 500 .72rem/1.6 var(--sans); color: var(--warn);
   background: color-mix(in srgb, var(--chassis) 88%, transparent);
   border: 1px solid var(--warn); border-radius: 999px; padding: 0 .55rem; }
+/* another window has this shell: one calm button in the middle, not a warning */
+.term-reconnect.term-away { top: 50%; left: 50%; right: auto; transform: translate(-50%, -50%);
+  color: var(--accent); border-color: var(--accent); font-size: .82rem; padding: .3rem .9rem;
+  max-width: calc(100% - 2rem); white-space: normal; text-align: center; }
+.term-content.term-offline:has(.term-away) .xterm { opacity: .3; }
 /* touch keybar: esc/tab/ctrl/arrows a phone keyboard doesn't have */
 .term-keys { display: none; }
 #term-keys { position: fixed; left: 0; right: 0; bottom: var(--kb-lift, 0px); z-index: 58; }   /* over a maximized group (57), under the drawer's scrim (59) */
@@ -2098,6 +2103,20 @@ kbd, .pi-keys { font-family: var(--mono); font-size: .68rem; line-height: 1.5;
 /* the count beside "Trash" in the user menu: there is something in it */
 .trash-row-n { margin-left: auto; font-family: var(--mono); font-size: .7rem; color: var(--faint); }
 .trash-row-n:empty { display: none; }
+.terms-n { margin-left: auto; font-family: var(--mono); font-size: .7rem; color: var(--warn); }
+.terms-n:empty { display: none; }
+/* Running terminals */
+.termlist-card { width: min(620px, 94vw); }
+.termlist { display: flex; flex-direction: column; gap: .1rem; }
+.termlist-where { font-size: .7rem; color: var(--faint); margin-left: .3rem; }
+.termlist-where.warn { color: var(--warn); }
+.termlist-item .trash-acts { opacity: 1; }
+.termlist-note { font-size: .74rem; padding-top: .3rem; }
+@media (max-width: 880px) {
+  .termlist-card { width: 100%; }
+  .termlist-item .trash-name, .termlist-item .trash-from { white-space: normal; }
+  .termlist-where { display: block; margin-left: 0; }
+}
 
 .tab-content.trash-view { overflow: auto; background: var(--bg); }
 .trash-head { display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap;

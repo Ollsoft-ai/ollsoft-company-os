@@ -92,7 +92,8 @@ _LEAD_ICON_RE = re.compile(r"^\W+", re.UNICODE)
 # restating it, so the two cannot drift the way MIN_V=20 drifted from v=23.
 # Bump whenever backend behaviour changes, so a stale backend cannot report
 # itself current and be silently skipped by a bounce.
-BACKEND_V = 38   # /api/artifact/state: a page's own per-viewer memory
+BACKEND_V = 39   # /api/pty/sessions + /api/pty/end; busy hidden shells are never evicted
+# 38: /api/artifact/state: a page's own per-viewer memory
 # 37: kb-read/kb-write/bytes/upload/delete checked on the opened fd, /api/artifact/bytes
 
 
@@ -2605,16 +2606,28 @@ async def cron_toggle(request: web.Request) -> web.Response:
 # and reattaches. A shell ends only when its tab is explicitly killed, when
 # the shell itself exits, or when the oldest detached session is evicted to
 # make room. (Backend restarts still end all shells — ptys die with us.)
+# /api/pty/sessions lists every running shell, so one no tab shows any more
+# (its tab was closed in another window, the layout lost it) can be opened
+# again instead of running unseen until it is evicted.
 PTY_SESSIONS: dict = {}
 PTY_BUF_MAX = 256 * 1024
 PTY_QUEUE_MAX = 4 * 1024 * 1024   # unsent backlog to a slow client before resync
 PTY_MAX_SESSIONS = 12
 _SID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _term_name(raw: str) -> str:
+    """The tab's name as the client sent it — shown back in the list only."""
+    return _CTRL_RE.sub("", raw or "").strip()[:64]
 
 
 class PtySession:
-    def __init__(self, sid: str):
+    def __init__(self, sid: str, name: str = ""):
         self.sid = sid
+        self.name = name
+        self.created_at = time.time()
+        self.last_output = self.created_at
         self.buf = bytearray()
         self.total = 0                   # bytes ever produced (replay offsets)
         self.ws = None
@@ -2663,6 +2676,7 @@ class PtySession:
         if not data:                     # EOF: the shell exited
             self._teardown()
             return
+        self.last_output = time.time()
         self.total += len(data)
         self.buf.extend(data)
         if len(self.buf) > PTY_BUF_MAX:
@@ -2702,6 +2716,40 @@ class PtySession:
     def kill(self) -> None:
         """Explicit kill (tab ×) — ends the shell like closing a tab always did."""
         self._teardown()
+
+    def foreground(self) -> tuple:
+        """(pid, argv, cwd) of what runs in the terminal's foreground — the
+        shell itself when it sits at a prompt, `claude` while that runs."""
+        try:
+            pid = os.tcgetpgrp(self.fd)
+        except OSError:
+            pid = self.pid
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            argv = []
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = ""
+        return pid, argv, cwd
+
+    def busy(self) -> bool:
+        """Something other than the bare shell holds the terminal."""
+        return self.foreground()[0] != self.pid
+
+    def describe(self) -> dict:
+        pid, argv, cwd = self.foreground()
+        idle = pid == self.pid
+        cmd = " ".join(argv)
+        if idle:
+            cmd = os.path.basename(argv[0]).lstrip("-") if argv else ""
+        return {"sid": self.sid, "name": self.name, "busy": not idle,
+                "command": cmd[:300], "cwd": cwd,
+                "attached": self.q is not None,
+                "created": int(self.created_at), "last_output": int(self.last_output),
+                "detached_at": None if self.q is not None else int(self.detached_at)}
 
     def _teardown(self) -> None:
         if not self.alive:
@@ -2750,15 +2798,40 @@ class PtySession:
 
 
 def _evict_for_new_session() -> bool:
-    """Make room for a new shell. Only ever kills DETACHED sessions (nobody is
-    looking at them) — an attached terminal, or a detached one when the cap is
-    all attached, is never sacrificed. Returns True when there is room."""
+    """Make room for a new shell. Only ever kills a DETACHED session that sits
+    at a bare prompt — an attached terminal, or a hidden one still running
+    something (an agent mid-task is exactly what a lost tab hides), is never
+    sacrificed. Returns True when there is room."""
     if len(PTY_SESSIONS) < PTY_MAX_SESSIONS:
         return True
-    detached = [s for s in PTY_SESSIONS.values() if s.q is None]
-    if detached:
-        min(detached, key=lambda s: s.detached_at).kill()
+    idle = [s for s in PTY_SESSIONS.values() if s.q is None and not s.busy()]
+    if idle:
+        min(idle, key=lambda s: s.detached_at).kill()
     return len(PTY_SESSIONS) < PTY_MAX_SESSIONS
+
+
+async def pty_sessions(request: web.Request) -> web.Response:
+    """Every shell this backend runs, oldest first — attached or not."""
+    if not CAN_SHELL:
+        return web.json_response({"error": "this account has no shell"}, status=403)
+    live = sorted((s for s in PTY_SESSIONS.values() if s.alive), key=lambda s: s.created_at)
+    return web.json_response({"sessions": [s.describe() for s in live],
+                              "max": PTY_MAX_SESSIONS, "v": BACKEND_V})
+
+
+async def pty_end(request: web.Request) -> web.Response:
+    """End a shell by id, wherever (or whether) it is open."""
+    if not CAN_SHELL:
+        return web.json_response({"error": "this account has no shell"}, status=403)
+    try:
+        sid = (await request.json()).get("sid", "")
+    except (ValueError, AttributeError):
+        sid = ""
+    sess = PTY_SESSIONS.get(sid) if isinstance(sid, str) else None
+    if sess is None or not sess.alive:
+        return web.json_response({"error": "no such terminal"}, status=404)
+    sess.kill()
+    return web.json_response({"ok": True})
 
 
 async def pty_handler(request: web.Request) -> web.StreamResponse:
@@ -2777,6 +2850,7 @@ async def pty_handler(request: web.Request) -> web.StreamResponse:
     # conjured under an id whose session is gone (that silently swaps a dead
     # shell for a fresh one — and at the cap it would evict someone else's).
     create = request.query.get("create", "1") != "0"
+    name = _term_name(request.query.get("name", ""))
     ws = web.WebSocketResponse()
     await ws.prepare(request)
 
@@ -2815,12 +2889,15 @@ async def pty_handler(request: web.Request) -> web.StreamResponse:
             return await _bye({"detached": True})
         if not sess.alive or PTY_SESSIONS.get(sid) is not sess:
             return await _bye({"exit": True})
+        if name:
+            sess.name = name
     if sess is None or not sess.alive:
         if not create:
             return await _bye({"gone": True})
         if not _evict_for_new_session():
-            return await _bye({"error": "too many terminals — close one first"})
-        sess = PtySession(sid)
+            return await _bye({"error": f"too many terminals — {PTY_MAX_SESSIONS} are running; "
+                                        "end one in Running terminals first"})
+        sess = PtySession(sid, name)
         PTY_SESSIONS[sid] = sess
         sess.attach_seq += 1
     # snapshot + seed + attach happen with no await in between (single-threaded
@@ -2941,6 +3018,8 @@ def make_app() -> web.Application:
     app.router.add_post("/api/cron/remove", _cron_guard(cron_remove))
     app.router.add_post("/api/cron/toggle", _cron_guard(cron_toggle))
     app.router.add_get("/pty", pty_handler)
+    app.router.add_get("/api/pty/sessions", pty_sessions)
+    app.router.add_post("/api/pty/end", pty_end)
     kbacp.add_routes(app)   # /acp and /api/acp/* — agent chat
     return app
 
