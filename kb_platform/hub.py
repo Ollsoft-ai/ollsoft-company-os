@@ -1220,11 +1220,36 @@ def _login_keys(request: web.Request, user: str) -> list[str]:
     return keys
 
 
+# A backend whose accept queue is full answers connect() with EAGAIN (or, on
+# a blocking socket, a timeout): a page pulling fifty images through it at
+# once, not a dead process. Taking that for dead was not harmless — the hub
+# unlinked the socket and started a SECOND backend, and every terminal the
+# first one ran (agents mid-task) kept running where no request could reach
+# it again. Only a backend that stays saturated this long is replaced.
+BACKEND_BUSY_GRACE = 30.0
+
+
+def _probe_backend(sock) -> str:
+    """'up', 'busy' (alive, its accept queue full) or 'down'."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.2)
+        s.connect(str(sock))
+        return "up"
+    except (BlockingIOError, TimeoutError):
+        return "busy"
+    except OSError:
+        return "down"
+    finally:
+        s.close()
+
+
 class Hub:
     def __init__(self):
         self.key = common.load_session_key()
         self._user_sessions: dict[str, aiohttp.ClientSession] = {}
         self._spawn_locks: dict[str, asyncio.Lock] = {}
+        self._busy_since: dict[str, float] = {}   # socket -> first saturated probe
         self._syncd_session: aiohttp.ClientSession | None = None
         self._stt_key = self._load_stt_key()
         self._stt_used: dict[str, tuple[str, int]] = {}   # user -> (utc day, bytes)
@@ -1281,15 +1306,12 @@ class Hub:
                 return False
         except OSError:
             return False
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            s.settimeout(0.2)
-            s.connect(str(sock))
-            return True
-        except OSError:
-            return False
-        finally:
-            s.close()
+        state = _probe_backend(sock)
+        if state == "busy":
+            since = self._busy_since.setdefault(str(sock), time.monotonic())
+            return time.monotonic() - since < BACKEND_BUSY_GRACE
+        self._busy_since.pop(str(sock), None)
+        return state == "up"
 
     async def _spawn_backend(self, user: str, sock: Path) -> None:
         # (Re)create the per-user socket dir as root, owned by the user, 0700.

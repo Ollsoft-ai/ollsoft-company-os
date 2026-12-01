@@ -3044,7 +3044,9 @@ def main() -> None:
             await asyncio.sleep(0.02)
 
     app.on_startup.append(_fix_perms)
-    web.run_app(app, path=args.uds, print=None)
+    # A page loading dozens of images opens dozens of connections at once; a
+    # queue that overflows reads to the hub as a backend that is not there.
+    web.run_app(app, path=args.uds, print=None, backlog=1024)
 
 
 if __name__ == "__main__":
