@@ -130,9 +130,7 @@ so it is what you should reach for every time:
 1. A dedicated OS group per audience, e.g. `proj-<name>` / `team-<name>`,
    with **`kbindexer` as a member** (otherwise the folder is invisible to
    search). Creating a group needs an admin — ask krystof.
-2. `chgrp -R <group> <folder>`; `chmod -R g+rwX,o-rwx <folder>`; and `chmod
-   g+s` on every directory, so new files inherit the group instead of the
-   creator's private one.
+2. `chgrp -R <group> <folder>`; `chmod -R g+rwX,o-rwx <folder>`; `chmod g+s` on every directory, so new files inherit the group instead of the creator's private one; and `setfacl -R -d -m u::rwx,g::rwx,o::--- <folder>`, so they inherit the folder's **permissions** too. Without that default ACL a new file's bits come from the writer's umask: Hermes and tmux/SSH shells run at `0002` and make world-readable files, the web terminal runs at `0077` and makes owner-only ones.
 3. Whole-company audience = the existing `kb-users` group. No new group, and
    new hires inherit access automatically — same reasoning as `kb_users` in
    **kb-database**.
